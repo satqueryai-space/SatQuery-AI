@@ -3,3 +3,5 @@ __pycache__/
 *.pyc
 .env
 member2_remote_sensing/data/output/
+
+geochat-model/
