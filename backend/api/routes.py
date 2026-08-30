@@ -5,7 +5,6 @@ import uuid
 from fastapi import APIRouter, UploadFile, File, HTTPException
 
 from api.schemas import AnalyzeRequest, AnalysisResponse
-
 from agents.query_router import route_query
 from agents.general_agent import answer_general_query
 from agents.analysis_agent import analyze_query
@@ -69,12 +68,13 @@ async def upload_image(file: UploadFile = File(...)):
     if extension not in allowed_extensions:
         raise HTTPException(
             status_code=400,
-            detail="Unsupported image format. "
-                   "Allowed: JPG, JPEG, PNG, WEBP, TIF, TIFF."
+            detail=(
+                "Unsupported image format. "
+                "Allowed: JPG, JPEG, PNG, WEBP, TIF, TIFF."
+            )
         )
 
-    # Generate a unique filename so uploads never overwrite
-    # each other.
+    # Generate unique filename
     original_name = Path(file.filename).name
     unique_name = f"{uuid.uuid4().hex}_{original_name}"
 
@@ -107,10 +107,10 @@ async def analyze(request: AnalyzeRequest):
     """
     Main SatQuery-AI endpoint.
 
-    Routes the user's query to either:
+    The query router decides whether the request should go to:
 
-    1. Satellite image analysis
-    2. General query agent
+    1. analysis_agent
+    2. general_agent
     """
 
     query = request.query.strip()
@@ -130,182 +130,46 @@ async def analyze(request: AnalyzeRequest):
     # STEP 1: ROUTE QUERY
     # =====================================================
 
-    route_result = None
-
     try:
         route_result = route_query(
             query=query,
             image_ids=image_ids
         )
 
-    except TypeError:
-        # Backward compatibility if router only accepts query
-        try:
-            route_result = route_query(query)
-        except Exception as e:
-            execution_trace.append(
-                f"Router fallback used: {str(e)}"
-            )
-
     except Exception as e:
-        execution_trace.append(
-            f"Router error: {str(e)}"
+        raise HTTPException(
+            status_code=500,
+            detail=f"Query routing failed: {str(e)}"
         )
 
-    # =====================================================
-    # EXTRACT ROUTE NAME
-    # =====================================================
-
-    route_name = ""
-
-    if isinstance(route_result, str):
-        route_name = route_result.lower()
-
-    elif isinstance(route_result, dict):
-        route_name = str(
-            route_result.get(
-                "route",
-                route_result.get(
-                    "agent",
-                    route_result.get(
-                        "task",
-                        route_result.get(
-                            "intent",
-                            ""
-                        )
-                    )
-                )
-            )
-        ).lower()
-
-    # =====================================================
-    # STEP 2: DETERMINE IMAGE ANALYSIS
-    # =====================================================
-
-    query_lower = query.lower()
-
-    image_keywords = {
-        "image",
-        "images",
-        "satellite",
-        "satellite image",
-        "water",
-        "lake",
-        "river",
-        "vegetation",
-        "forest",
-        "plant",
-        "land",
-        "ground",
-        "built",
-        "building",
-        "urban",
-        "brightness",
-        "bright",
-        "dark",
-        "shadow",
-        "rgb",
-        "color",
-        "colour",
-        "dominant",
-        "feature",
-        "object",
-        "area",
-        "region",
-        "terrain",
-        "cloud",
-        "road",
-        "agriculture",
-        "crop",
-        "image analysis",
-        "visual"
-    }
-
-    # Keywords specifically for temporal/change analysis
-    change_keywords = {
-        "change",
-        "changes",
-        "changed",
-        "difference",
-        "differences",
-        "compare",
-        "comparison",
-        "before",
-        "after",
-        "previous",
-        "current",
-        "temporal",
-        "time series",
-        "growth",
-        "increase",
-        "decrease",
-        "development",
-        "deforestation",
-        "construction",
-        "land use change",
-        "land cover change"
-    }
-
-    has_image_keywords = any(
-        keyword in query_lower
-        for keyword in image_keywords
+    execution_trace.append(
+        f"Router selected {route_result.get('agent', 'unknown')}"
     )
 
-    has_change_keywords = any(
-        keyword in query_lower
-        for keyword in change_keywords
+    execution_trace.append(
+        f"Task: {route_result.get('task', 'unknown')}"
     )
 
-    route_is_analysis = any(
-        keyword in route_name
-        for keyword in (
-            "analysis",
-            "analyze",
-            "visual",
-            "image",
-            "satellite",
-            "vqa",
-            "grounding",
-            "change",
-            "detection"
-        )
-    )
+    # =====================================================
+    # STEP 2: GET AGENT
+    # =====================================================
 
-    # Images are required for visual analysis.
-    # Two or more images strongly indicate comparison/change detection.
-    requires_image_analysis = (
-        len(image_ids) > 0
-        and (
-            has_image_keywords
-            or has_change_keywords
-            or route_is_analysis
-            or len(image_ids) >= 2
-        )
-    )
+    agent = route_result.get("agent")
 
     # =====================================================
     # STEP 3: IMAGE ANALYSIS
     # =====================================================
 
-    if requires_image_analysis:
+    if agent == "analysis_agent":
 
-        if len(image_ids) >= 2 and has_change_keywords:
-            execution_trace.append(
-                "Query identified as multi-image change analysis"
-            )
-        else:
-            execution_trace.append(
-                "Query routed to analysis_agent"
-            )
+        execution_trace.append(
+            "Query routed to analysis_agent"
+        )
 
         try:
             result = analyze_query(
                 query=query,
                 image_ids=image_ids
-            )
-
-            execution_trace.append(
-                "Analysis agent processed query"
             )
 
         except Exception as e:
@@ -314,11 +178,15 @@ async def analyze(request: AnalyzeRequest):
                 detail=f"Image analysis failed: {str(e)}"
             )
 
+        execution_trace.append(
+            "Analysis agent processed query"
+        )
+
     # =====================================================
     # STEP 4: GENERAL QUERY
     # =====================================================
 
-    else:
+    elif agent == "general_agent":
 
         execution_trace.append(
             "Query routed to general_agent"
@@ -327,18 +195,29 @@ async def analyze(request: AnalyzeRequest):
         try:
             result = answer_general_query(query)
 
-            execution_trace.append(
-                "General agent processed query"
-            )
-
         except Exception as e:
             raise HTTPException(
                 status_code=500,
                 detail=f"General query processing failed: {str(e)}"
             )
 
+        execution_trace.append(
+            "General agent processed query"
+        )
+
     # =====================================================
-    # STEP 5: NORMALIZE RESULT
+    # STEP 5: UNKNOWN ROUTE
+    # =====================================================
+
+    else:
+
+        raise HTTPException(
+            status_code=500,
+            detail=f"Unknown agent selected: {agent}"
+        )
+
+    # =====================================================
+    # STEP 6: NORMALIZE RESULT
     # =====================================================
 
     if isinstance(result, dict):
@@ -355,7 +234,7 @@ async def analyze(request: AnalyzeRequest):
 
         task = result.get(
             "task",
-            "completed"
+            route_result.get("task", "completed")
         )
 
         evidence = result.get(
@@ -385,22 +264,32 @@ async def analyze(request: AnalyzeRequest):
 
         answer = str(result)
         confidence = 1.0
-        task = "completed"
+        task = route_result.get(
+            "task",
+            "completed"
+        )
         evidence = []
         visual_output = None
         statistics = {}
 
     # =====================================================
-    # STEP 6: FINAL RESPONSE
+    # STEP 7: VALIDATE CONFIDENCE
     # =====================================================
 
     try:
         confidence = float(confidence)
+
     except (TypeError, ValueError):
         confidence = 0.5
 
-    # Keep confidence in valid range
-    confidence = max(0.0, min(1.0, confidence))
+    confidence = max(
+        0.0,
+        min(1.0, confidence)
+    )
+
+    # =====================================================
+    # STEP 8: FINAL RESPONSE
+    # =====================================================
 
     return AnalysisResponse(
         answer=str(answer),

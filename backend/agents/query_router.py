@@ -6,7 +6,7 @@ def route_query(
     image_ids: list[str] | None = None
 ) -> Dict:
     """
-    Route SatQuery-AI queries to the appropriate analysis task.
+    Route SatQuery-AI queries to the appropriate agent.
 
     Supported tasks:
     - change_detection
@@ -18,8 +18,19 @@ def route_query(
     """
 
     query_lower = query.lower().strip()
-
     image_ids = image_ids or []
+
+    # =========================================================
+    # NO IMAGE -> GENERAL AGENT
+    # =========================================================
+
+    if not image_ids:
+        return {
+            "agent": "general_agent",
+            "task": "general",
+            "query": query,
+            "reason": "No images were supplied."
+        }
 
     # =========================================================
     # CHANGE DETECTION
@@ -56,18 +67,14 @@ def route_query(
 
     if (
         len(image_ids) >= 2
-        and any(
-            keyword in query_lower
-            for keyword in change_keywords
-        )
+        and any(keyword in query_lower for keyword in change_keywords)
     ):
         return {
             "agent": "analysis_agent",
             "task": "change_detection",
             "query": query,
-            "reason": "Two images and a temporal/change query were provided."
+            "reason": "Multiple images and a change/comparison query were provided."
         }
-
 
     # =========================================================
     # GROUNDING / LOCALIZATION
@@ -88,20 +95,13 @@ def route_query(
         "identify the location"
     ]
 
-    if (
-        len(image_ids) > 0
-        and any(
-            keyword in query_lower
-            for keyword in grounding_keywords
-        )
-    ):
+    if any(keyword in query_lower for keyword in grounding_keywords):
         return {
             "agent": "analysis_agent",
             "task": "grounding",
             "query": query,
-            "reason": "Query requests object localization."
+            "reason": "The query requests localization of objects or features."
         }
-
 
     # =========================================================
     # CAPTIONING
@@ -110,28 +110,24 @@ def route_query(
     caption_keywords = [
         "describe this image",
         "describe the image",
+        "describe this satellite image",
         "describe the scene",
         "give me a description",
         "caption this",
         "generate a caption",
         "what does this image show",
-        "what is shown in this image"
+        "what is shown in this image",
+        "describe the land cover",
+        "describe the area"
     ]
 
-    if (
-        len(image_ids) > 0
-        and any(
-            keyword in query_lower
-            for keyword in caption_keywords
-        )
-    ):
+    if any(keyword in query_lower for keyword in caption_keywords):
         return {
             "agent": "analysis_agent",
             "task": "captioning",
             "query": query,
-            "reason": "Query requests image captioning."
+            "reason": "The query requests a description of the uploaded image."
         }
-
 
     # =========================================================
     # VQA
@@ -149,23 +145,21 @@ def route_query(
         "identify",
         "count",
         "visible",
-        "present"
+        "present",
+        "objects",
+        "object",
+        "infrastructure",
+        "major objects",
+        "features"
     ]
 
-    if (
-        len(image_ids) > 0
-        and any(
-            keyword in query_lower
-            for keyword in vqa_keywords
-        )
-    ):
+    if any(keyword in query_lower for keyword in vqa_keywords):
         return {
             "agent": "analysis_agent",
             "task": "vqa",
             "query": query,
-            "reason": "Query requires visual question answering."
+            "reason": "The query requires visual question answering."
         }
-
 
     # =========================================================
     # GENERAL IMAGE ANALYSIS
@@ -181,13 +175,18 @@ def route_query(
         "shown",
         "visible",
         "land",
+        "land cover",
         "water",
         "vegetation",
         "forest",
         "lake",
         "river",
         "building",
+        "buildings",
         "road",
+        "roads",
+        "bridge",
+        "bridges",
         "mountain",
         "snow",
         "cloud",
@@ -197,6 +196,7 @@ def route_query(
         "percent",
         "dominant",
         "feature",
+        "features",
         "detect",
         "detection",
         "classification",
@@ -212,23 +212,39 @@ def route_query(
         "dark",
         "darkness",
         "color",
-        "colour"
+        "colour",
+        "infrastructure"
     ]
 
-    if (
-        len(image_ids) > 0
-        and any(
-            keyword in query_lower
-            for keyword in image_keywords
-        )
-    ):
+    if any(keyword in query_lower for keyword in image_keywords):
         return {
             "agent": "analysis_agent",
             "task": "image_analysis",
             "query": query,
-            "reason": "Query requires satellite image analysis."
+            "reason": "An uploaded image is available and the query requires visual analysis."
         }
 
+    # =========================================================
+    # IMPORTANT FALLBACK
+    # =========================================================
+    #
+    # If an image was uploaded but the query doesn't contain
+    # obvious keywords, still send it to the image agent.
+    #
+    # Example:
+    # "Tell me about this"
+    # "What do you see?"
+    # "Explain this"
+    #
+    # =========================================================
+
+    if image_ids:
+        return {
+            "agent": "analysis_agent",
+            "task": "image_analysis",
+            "query": query,
+            "reason": "An image was uploaded, so the query is treated as image-related."
+        }
 
     # =========================================================
     # GENERAL QUERY
@@ -238,5 +254,5 @@ def route_query(
         "agent": "general_agent",
         "task": "general",
         "query": query,
-        "reason": "Query does not require image analysis."
+        "reason": "The query does not require image analysis."
     }

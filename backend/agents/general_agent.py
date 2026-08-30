@@ -1,27 +1,30 @@
 import os
+from pathlib import Path
 from typing import Dict
 
 from dotenv import load_dotenv
-from openai import OpenAI
+from google import genai
 
-load_dotenv()
+BACKEND_DIR = Path(__file__).resolve().parents[1]
 
-api_key = os.getenv("OPENAI_API_KEY")
+load_dotenv(BACKEND_DIR / ".env")
+
+api_key = os.getenv("GEMINI_API_KEY")
 
 if api_key:
-    client = OpenAI(api_key=api_key)
+    client = genai.Client(api_key=api_key)
 else:
     client = None
 
 
 def answer_general_query(query: str) -> Dict:
     """
-    Handle general non-image queries using OpenAI.
+    Handle general non-image queries using Google Gemini.
     """
 
     if client is None:
         return {
-            "answer": "OPENAI_API_KEY is not configured.",
+            "answer": "GEMINI_API_KEY is not configured.",
             "confidence": 0.0,
             "task": "failed",
             "evidence": [],
@@ -32,17 +35,17 @@ def answer_general_query(query: str) -> Dict:
             "execution_trace": [
                 "Query received",
                 "Query routed to general_agent",
-                "OPENAI_API_KEY not found"
+                "GEMINI_API_KEY not found"
             ]
         }
 
     try:
-        response = client.responses.create(
-            model="gpt-4.1-mini",
-            input=query
+        response = client.models.generate_content(
+            model="gemini-3.5-flash-lite",
+            contents=query
         )
 
-        answer = response.output_text
+        answer = response.text
 
         return {
             "answer": answer,
@@ -56,14 +59,14 @@ def answer_general_query(query: str) -> Dict:
             "execution_trace": [
                 "Query received",
                 "Query routed to general_agent",
-                "OpenAI API called",
+                "Gemini API called",
                 "General agent generated response"
             ]
         }
 
     except Exception as e:
         return {
-            "answer": f"OpenAI API error: {str(e)}",
+            "answer": f"Gemini API error: {str(e)}",
             "confidence": 0.0,
             "task": "failed",
             "evidence": [],
@@ -74,6 +77,6 @@ def answer_general_query(query: str) -> Dict:
             "execution_trace": [
                 "Query received",
                 "Query routed to general_agent",
-                "OpenAI API call failed"
+                "Gemini API call failed"
             ]
         }

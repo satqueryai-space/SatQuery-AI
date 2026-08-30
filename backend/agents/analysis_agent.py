@@ -1,18 +1,24 @@
 import os
+import sys
+import mimetypes
 from pathlib import Path
 from typing import Dict
 
 import rasterio
 from dotenv import load_dotenv
-from openai import OpenAI
+from google import genai
+from google.genai import types
 
-# Add parent project directory to Python path
+
+# ============================================================
+# PROJECT PATH
+# ============================================================
+
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-
-import sys
 
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
+
 
 from member2_remote_sensing.customer_pipeline import run_pipeline
 
@@ -21,12 +27,14 @@ from member2_remote_sensing.customer_pipeline import run_pipeline
 # ENVIRONMENT
 # ============================================================
 
-load_dotenv()
+BACKEND_DIR = Path(__file__).resolve().parents[1]
 
-api_key = os.getenv("OPENAI_API_KEY")
+load_dotenv(BACKEND_DIR / ".env")
+
+api_key = os.getenv("GEMINI_API_KEY")
 
 if api_key:
-    client = OpenAI(api_key=api_key)
+    client = genai.Client(api_key=api_key)
 else:
     client = None
 
@@ -35,8 +43,40 @@ else:
 # PATHS
 # ============================================================
 
-BACKEND_DIR = Path(__file__).resolve().parents[1]
 UPLOAD_DIR = BACKEND_DIR / "uploads"
+
+
+# ============================================================
+# HELPERS
+# ============================================================
+
+def get_mime_type(path: Path) -> str:
+    """
+    Get MIME type for Gemini image input.
+    """
+
+    mime_type, _ = mimetypes.guess_type(str(path))
+
+    if mime_type:
+        return mime_type
+
+    # Safe fallback
+    return "image/png"
+
+
+def get_image_info(path: Path) -> Dict:
+    """
+    Read basic satellite image metadata using rasterio.
+    """
+
+    with rasterio.open(path) as src:
+        return {
+            "width": src.width,
+            "height": src.height,
+            "bands": src.count,
+            "crs": str(src.crs),
+            "dtype": str(src.dtypes[0]),
+        }
 
 
 # ============================================================
@@ -45,252 +85,292 @@ UPLOAD_DIR = BACKEND_DIR / "uploads"
 
 def analyze_query(query: str, image_ids: list[str]) -> Dict:
 
+    trace = [
+        "Analysis agent started",
+        "Query received"
+    ]
+
+    # --------------------------------------------------------
+    # CHECK IMAGES
+    # --------------------------------------------------------
+
     if not image_ids:
+
         return {
-            "answer": "Please upload satellite images before asking an image-analysis question.",
+            "answer": "Please upload a satellite image before asking an image-analysis question.",
             "confidence": 0.0,
             "task": "failed",
             "evidence": [],
             "visual_output": None,
             "statistics": {},
-            "execution_trace": [
-                "Analysis agent started",
+            "execution_trace": trace + [
                 "No images supplied"
             ]
         }
 
-    if len(image_ids) < 2:
-        return {
-            "answer": "Please upload two satellite images: an earlier image and a later image.",
-            "confidence": 0.0,
-            "task": "failed",
-            "evidence": [],
-            "visual_output": None,
-            "statistics": {},
-            "execution_trace": [
-                "Analysis agent started",
-                "Only one image supplied"
-            ]
-        }
+    trace.append(f"{len(image_ids)} image(s) supplied")
 
     # --------------------------------------------------------
     # GET IMAGE PATHS
     # --------------------------------------------------------
 
-    earlier_path = UPLOAD_DIR / Path(image_ids[0]).name
-    later_path = UPLOAD_DIR / Path(image_ids[1]).name
+    image_paths = []
 
-    if not earlier_path.exists():
-        return {
-            "answer": f"Earlier image not found: {image_ids[0]}",
-            "confidence": 0.0,
-            "task": "failed",
-            "evidence": [],
-            "visual_output": None,
-            "statistics": {},
-            "execution_trace": [
-                "Analysis agent started",
-                "Earlier image not found"
-            ]
-        }
+    for image_id in image_ids:
 
-    if not later_path.exists():
-        return {
-            "answer": f"Later image not found: {image_ids[1]}",
-            "confidence": 0.0,
-            "task": "failed",
-            "evidence": [],
-            "visual_output": None,
-            "statistics": {},
-            "execution_trace": [
-                "Analysis agent started",
-                "Later image not found"
-            ]
-        }
+        image_path = UPLOAD_DIR / Path(image_id).name
+
+        if not image_path.exists():
+
+            return {
+                "answer": f"Image not found: {image_id}",
+                "confidence": 0.0,
+                "task": "failed",
+                "evidence": [],
+                "visual_output": None,
+                "statistics": {},
+                "execution_trace": trace + [
+                    f"Image not found: {image_id}"
+                ]
+            }
+
+        image_paths.append(image_path)
+
+    trace.append("All image files located")
 
     # --------------------------------------------------------
     # READ IMAGE INFORMATION
     # --------------------------------------------------------
 
+    image_infos = []
+
     try:
 
-        with rasterio.open(earlier_path) as src:
-            earlier_info = {
-                "width": src.width,
-                "height": src.height,
-                "bands": src.count,
-                "crs": str(src.crs),
-                "dtype": str(src.dtypes[0]),
-            }
+        for image_path in image_paths:
 
-        with rasterio.open(later_path) as src:
-            later_info = {
-                "width": src.width,
-                "height": src.height,
-                "bands": src.count,
-                "crs": str(src.crs),
-                "dtype": str(src.dtypes[0]),
-            }
+            info = get_image_info(image_path)
+
+            image_infos.append({
+                "filename": image_path.name,
+                **info
+            })
 
     except Exception as e:
 
         return {
-            "answer": f"Unable to read satellite images: {str(e)}",
+            "answer": f"Unable to read satellite image: {str(e)}",
             "confidence": 0.0,
             "task": "failed",
             "evidence": [],
             "visual_output": None,
             "statistics": {},
-            "execution_trace": [
-                "Analysis agent started",
-                "Rasterio failed to read images"
+            "execution_trace": trace + [
+                "Rasterio failed to read image"
             ]
         }
+
+    trace.append("Satellite image metadata read")
 
     # --------------------------------------------------------
     # RUN MEMBER 2 PIPELINE
     # --------------------------------------------------------
 
-    try:
+    pipeline_result = {}
 
-        with open(earlier_path, "rb") as earlier_file, \
-             open(later_path, "rb") as later_file:
+    if len(image_paths) >= 2:
+
+        try:
+
+            with open(image_paths[0], "rb") as earlier_file:
+                earlier_bytes = earlier_file.read()
+
+            with open(image_paths[1], "rb") as later_file:
+                later_bytes = later_file.read()
 
             pipeline_result = run_pipeline(
-                earlier_file.read(),
-                later_file.read()
+                earlier_bytes,
+                later_bytes
             )
 
-    except Exception as e:
+            trace.append("Member 2 remote-sensing pipeline executed")
 
-        return {
-            "answer": f"Remote sensing pipeline failed: {str(e)}",
-            "confidence": 0.0,
-            "task": "failed",
-            "evidence": [],
-            "visual_output": None,
-            "statistics": {},
-            "execution_trace": [
-                "Analysis agent started",
-                "Member 2 pipeline called",
-                "Pipeline failed"
-            ]
+        except Exception as e:
+
+            pipeline_result = {
+                "status": "failed",
+                "error": str(e)
+            }
+
+            trace.append("Member 2 pipeline failed")
+
+    else:
+
+        pipeline_result = {
+            "status": "skipped",
+            "reason": "Only one image supplied; single-image visual analysis requested."
         }
 
-    # --------------------------------------------------------
-    # BUILD STATISTICS
-    # --------------------------------------------------------
-
-    statistics = {
-        "earlier_image": earlier_info,
-        "later_image": later_info,
-        "pipeline_status": pipeline_result.get(
-            "status",
-            "unknown"
+        trace.append(
+            "Member 2 pipeline skipped because only one image was supplied"
         )
-    }
 
     # --------------------------------------------------------
-    # GENERATE ANSWER
+    # CHECK GEMINI API KEY
     # --------------------------------------------------------
 
     if client is None:
 
-        answer = (
-            "The satellite images were successfully received and "
-            "validated. The remote-sensing pipeline is ready for "
-            "analysis, but OPENAI_API_KEY is not configured."
-        )
-
         return {
-            "answer": answer,
-            "confidence": 0.8,
-            "task": "image_analysis",
+            "answer": (
+                "Satellite image received successfully, but "
+                "GEMINI_API_KEY is not configured."
+            ),
+            "confidence": 0.0,
+            "task": "failed",
             "evidence": [
-                "Earlier satellite image validated",
-                "Later satellite image validated"
+                "Satellite image located",
+                "Image metadata read"
             ],
             "visual_output": None,
-            "statistics": statistics,
-            "execution_trace": [
-                "Analysis agent started",
-                "Images loaded",
-                "Member 2 pipeline executed",
-                "OpenAI API key not configured"
+            "statistics": {
+                "images": image_infos,
+                "pipeline": pipeline_result
+            },
+            "execution_trace": trace + [
+                "GEMINI_API_KEY not configured"
             ]
         }
 
     # --------------------------------------------------------
-    # ASK OPENAI TO EXPLAIN RESULT
+    # PREPARE GEMINI INPUT
+    # --------------------------------------------------------
+
+    contents = []
+
+    # Add actual satellite images
+    for index, image_path in enumerate(image_paths):
+
+        with open(image_path, "rb") as f:
+            image_bytes = f.read()
+
+        mime_type = get_mime_type(image_path)
+
+        contents.append(
+            types.Part.from_bytes(
+                data=image_bytes,
+                mime_type=mime_type
+            )
+        )
+
+        if len(image_paths) == 1:
+            contents.append(
+                "This is the satellite image provided by the user."
+            )
+
+        elif index == 0:
+            contents.append(
+                "This is the EARLIER satellite image."
+            )
+
+        elif index == 1:
+            contents.append(
+                "This is the LATER satellite image."
+            )
+
+    # --------------------------------------------------------
+    # PROMPT
+    # --------------------------------------------------------
+
+    prompt = f"""
+You are SatQuery AI, a satellite and remote-sensing image analysis assistant.
+
+The user asked:
+
+"{query}"
+
+You have been given the actual satellite image(s).
+
+IMPORTANT RULES:
+
+1. Analyze the actual pixels in the supplied image(s).
+2. Do NOT invent objects that are not visibly supported by the image.
+3. Do NOT assume that an object exists just because it is common in satellite imagery.
+4. If the user asks about cars, bridges, roads, buildings, rivers,
+   vegetation, construction, land cover, etc., inspect the image carefully.
+5. If an object is too small or unclear to confidently identify, say so.
+6. If two images are supplied, compare the EARLIER and LATER images.
+7. Clearly distinguish observations from assumptions.
+8. For satellite imagery, prefer phrases such as:
+   "visible", "appears to be", "likely", or "cannot be confirmed"
+   when appropriate.
+9. Answer the user's exact question rather than giving a generic image caption.
+
+Remote-sensing pipeline information:
+
+{pipeline_result}
+
+Image metadata:
+
+{image_infos}
+
+Now answer the user's question based primarily on the actual supplied image(s).
+"""
+
+    contents.append(prompt)
+
+    trace.append("Actual satellite image(s) attached to Gemini request")
+
+    # --------------------------------------------------------
+    # CALL GEMINI
     # --------------------------------------------------------
 
     try:
 
-        prompt = f"""
-You are SatQuery AI, a satellite image analysis assistant.
-
-User query:
-{query}
-
-Two satellite images were processed.
-
-Earlier image:
-{earlier_info}
-
-Later image:
-{later_info}
-
-Pipeline result:
-{pipeline_result}
-
-Give a concise answer to the user's query.
-
-Important:
-- Do not invent satellite observations.
-- Only make claims supported by the supplied information.
-- If the available pipeline result is insufficient to answer the
-  user's question, clearly say that deeper remote-sensing analysis
-  is required.
-"""
-
-        response = client.responses.create(
-            model="gpt-4.1-mini",
-            input=prompt
+        response = client.models.generate_content(
+            model="gemini-3.5-flash",
+            contents=contents
         )
 
-        answer = response.output_text
+        answer = response.text
+
+        if not answer:
+            answer = "Gemini returned an empty response."
+
+        trace.append("Gemini visual analysis completed")
 
         return {
             "answer": answer,
-            "confidence": 0.85,
+            "confidence": 0.9,
             "task": "image_analysis",
             "evidence": [
-                "Satellite images validated",
-                "Remote sensing pipeline executed"
+                "Actual satellite image supplied to Gemini",
+                "Image metadata inspected",
+                "Gemini visual analysis completed"
             ],
             "visual_output": None,
-            "statistics": statistics,
-            "execution_trace": [
-                "Analysis agent started",
-                "Images loaded",
-                "Member 2 pipeline executed",
-                "OpenAI API called",
-                "Analysis response generated"
-            ]
+            "statistics": {
+                "images": image_infos,
+                "image_count": len(image_paths),
+                "pipeline": pipeline_result,
+                "llm_used": True
+            },
+            "execution_trace": trace
         }
 
     except Exception as e:
 
         return {
-            "answer": f"OpenAI analysis error: {str(e)}",
+            "answer": f"Gemini visual analysis error: {str(e)}",
             "confidence": 0.0,
             "task": "failed",
             "evidence": [],
             "visual_output": None,
-            "statistics": statistics,
-            "execution_trace": [
-                "Analysis agent started",
-                "Images processed",
-                "OpenAI API call failed"
+            "statistics": {
+                "images": image_infos,
+                "pipeline": pipeline_result,
+                "llm_used": False
+            },
+            "execution_trace": trace + [
+                "Gemini API call failed"
             ]
         }
